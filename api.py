@@ -24,12 +24,29 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-print("Loading retriever and generator at startup...")
-retriever = load_retriever(k=8)
-generator = load_generator()
-if retriever is None:
-    print("WARNING: No FAISS index found. Upload PDFs to get started.")
-print("All systems ready!")
+os.makedirs("data", exist_ok=True)
+print("Ensured data/ directory exists.")
+
+print("Loading retriever at startup...")
+try:
+    retriever = load_retriever(k=8)
+    if retriever is None:
+        print("WARNING: No FAISS index found. Upload PDFs to get started.")
+    else:
+        print("Retriever loaded successfully.")
+except Exception as e:
+    print(f"ERROR: Failed to load retriever — {e}")
+    retriever = None
+
+print("Loading generator at startup...")
+try:
+    generator = load_generator()
+    print("Generator loaded successfully.")
+except Exception as e:
+    print(f"ERROR: Failed to load generator — {e}")
+    generator = None
+
+print("Startup complete.")
 
 class QuestionRequest(BaseModel):
     question: str
@@ -39,6 +56,11 @@ class QuestionRequest(BaseModel):
 
 class RegisterRequest(BaseModel):
     name: str
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.get("/")
@@ -64,6 +86,12 @@ def register(req: RegisterRequest):
 def ask(req: QuestionRequest):
     if not req.question.strip():
         return {"error": "Question cannot be empty"}
+
+    if retriever is None:
+        return {"error": "No documents indexed yet. Please upload a PDF first."}
+
+    if generator is None:
+        return {"error": "Generator unavailable. Check GROQ_API_KEY and service connectivity."}
 
     print(f"Question: {req.question}")
     docs = retrieve_chunks(req.question, retriever)
