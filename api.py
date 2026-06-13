@@ -27,8 +27,9 @@ app.add_middleware(
 print("Loading retriever and generator at startup...")
 retriever = load_retriever(k=8)
 generator = load_generator()
+if retriever is None:
+    print("WARNING: No FAISS index found. Upload PDFs to get started.")
 print("All systems ready!")
-
 
 class QuestionRequest(BaseModel):
     question: str

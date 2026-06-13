@@ -1,6 +1,6 @@
+import os
 from langchain_community.vectorstores import FAISS
 from langchain_community.embeddings import HuggingFaceEmbeddings
-
 def load_retriever(k=8):
     print("Loading embedding model...")
     embeddings = HuggingFaceEmbeddings(
@@ -8,7 +8,9 @@ def load_retriever(k=8):
         model_kwargs={"device": "cpu"},
         encode_kwargs={"normalize_embeddings": True}
     )
-
+    if not os.path.exists("faiss_index"):
+        print("No FAISS index found — starting with empty index")
+        return None
     print("Loading FAISS index from disk...")
     vectorstore = FAISS.load_local(
         "faiss_index",
@@ -16,20 +18,10 @@ def load_retriever(k=8):
         allow_dangerous_deserialization=True
     )
     print("FAISS index loaded successfully.")
-
-    # MMR = Maximum Marginal Relevance
-    # Instead of returning the 8 most similar chunks
-    # it fetches 30 candidates first, then picks 8 that are
-    # both relevant AND diverse — meaning from different documents
     retriever = vectorstore.as_retriever(
         search_type="mmr",
-        search_kwargs={
-            "k": k,
-            "fetch_k": 30,
-            "lambda_mult": 0.6
-        }
+        search_kwargs={"k": k, "fetch_k": 30, "lambda_mult": 0.6}
     )
-
     return retriever
 
 
