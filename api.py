@@ -1,20 +1,23 @@
 import os
 import shutil
 import time
-from fastapi import FastAPI, UploadFile, File
+import asyncio
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from supabase import create_client
+from dotenv import load_dotenv
 
-from ingest import run_ingestion
 from retriever import load_retriever, retrieve_chunks
 from generator import load_generator, answer_question
 from database import create_user, save_question, get_user_history, get_all_history
 
-app = FastAPI(
-    title="Research Paper Q&A API",
-    description="Ask questions about your research papers using RAG",
-    version="2.0.0"
-)
+load_dotenv()
+
+BUCKET = "rag-storage"
+supabase_client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
+
+app = FastAPI(title="Research RAG API", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -24,13 +27,153 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-print("Loading retriever and generator at startup...")
+# Upload progress tracking
+upload_progress = {}
+
+
+def ensure_dirs():
+    os.makedirs("data", exist_ok=True)
+    os.makedirs("faiss_index", exist_ok=True)
+
+
+def download_faiss_from_supabase():
+    """Download FAISS index from Supabase Storage on startup."""
+    try:
+        for fname in ["index.faiss", "index.pkl"]:
+            data = supabase_client.storage.from_(BUCKET).download(f"faiss/{fname}")
+            with open(f"faiss_index/{fname}", "wb") as f:
+                f.write(data)
+        print("FAISS index downloaded from Supabase Storage.")
+        return True
+    except Exception as e:
+        print(f"No FAISS index in Supabase Storage: {e}")
+        return False
+
+
+def upload_faiss_to_supabase():
+    """Upload FAISS index to Supabase Storage after indexing."""
+    try:
+        for fname in ["index.faiss", "index.pkl"]:
+            fpath = f"faiss_index/{fname}"
+            if os.path.exists(fpath):
+                with open(fpath, "rb") as f:
+                    content = f.read()
+                try:
+                    supabase_client.storage.from_(BUCKET).remove([f"faiss/{fname}"])
+                except:
+                    pass
+                supabase_client.storage.from_(BUCKET).upload(f"faiss/{fname}", content)
+        print("FAISS index uploaded to Supabase Storage.")
+    except Exception as e:
+        print(f"Failed to upload FAISS index: {e}")
+
+
+def upload_pdf_to_supabase(pdf_path: str, filename: str):
+    """Upload a PDF file to Supabase Storage."""
+    try:
+        with open(pdf_path, "rb") as f:
+            content = f.read()
+        try:
+            supabase_client.storage.from_(BUCKET).remove([f"pdfs/{filename}"])
+        except:
+            pass
+        supabase_client.storage.from_(BUCKET).upload(f"pdfs/{filename}", content)
+        print(f"PDF uploaded to Supabase Storage: {filename}")
+    except Exception as e:
+        print(f"Failed to upload PDF to Supabase: {e}")
+
+
+def get_all_pdfs_from_supabase():
+    try:
+        files = supabase_client.storage.from_(BUCKET).list(
+            "pdfs",
+            {"limit": 100, "offset": 0}
+        )
+        pdf_names = [f["name"] for f in files if f["name"].endswith(".pdf")]
+        print(f"Found {len(pdf_names)} PDFs in Supabase Storage: {pdf_names}")
+        return pdf_names
+    except Exception as e:
+        print(f"Failed to list PDFs: {e}")
+        return []
+
+
+def index_pdf_background(filename: str, save_path: str, upload_id: str):
+    """Background task to index a PDF and update progress."""
+    global retriever
+    try:
+        from langchain_community.document_loaders import PyMuPDFLoader
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+        from langchain_community.embeddings import HuggingFaceEmbeddings
+        from langchain_community.vectorstores import FAISS
+
+        upload_progress[upload_id] = {"status": "loading", "progress": 10, "message": "Loading PDF..."}
+
+        loader = PyMuPDFLoader(save_path)
+        documents = loader.load()
+        pages = len(documents)
+
+        upload_progress[upload_id] = {"status": "chunking", "progress": 25, "message": f"Chunking {pages} pages..."}
+
+        splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+        chunks = splitter.split_documents(documents)
+
+        upload_progress[upload_id] = {"status": "embedding", "progress": 40, "message": f"Embedding {len(chunks)} chunks..."}
+
+        embeddings = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-L6-v2",
+            model_kwargs={"device": "cpu"},
+            encode_kwargs={"normalize_embeddings": True}
+        )
+
+        upload_progress[upload_id] = {"status": "indexing", "progress": 65, "message": "Building FAISS index..."}
+
+        if os.path.exists("faiss_index/index.faiss"):
+            existing = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
+            new_index = FAISS.from_documents(chunks, embeddings)
+            existing.merge_from(new_index)
+            existing.save_local("faiss_index")
+        else:
+            vectorstore = FAISS.from_documents(chunks, embeddings)
+            vectorstore.save_local("faiss_index")
+
+        upload_progress[upload_id] = {"status": "saving", "progress": 80, "message": "Saving to cloud storage..."}
+
+        # Upload PDF and updated index to Supabase
+        upload_pdf_to_supabase(save_path, filename)
+        upload_faiss_to_supabase()
+
+        # Reload retriever
+        retriever = load_retriever(k=8)
+
+        upload_progress[upload_id] = {
+            "status": "complete",
+            "progress": 100,
+            "message": f"Done! {pages} pages, {len(chunks)} chunks indexed.",
+            "pages": pages,
+            "chunks": len(chunks)
+        }
+
+    except Exception as e:
+        upload_progress[upload_id] = {"status": "error", "progress": 0, "message": str(e)}
+        print(f"Indexing failed: {e}")
+
+
+# ── Startup ───────────────────────────────────────────────────────────────────
+print("Starting up...")
+ensure_dirs()
+
+print("Downloading FAISS index from Supabase...")
+has_index = download_faiss_from_supabase()
+
+print("Loading retriever...")
 retriever = load_retriever(k=8)
+
+print("Loading generator...")
 generator = load_generator()
-if retriever is None:
-    print("WARNING: No FAISS index found. Upload PDFs to get started.")
 print("All systems ready!")
 
+
+# ── Request models ────────────────────────────────────────────────────────────
 class QuestionRequest(BaseModel):
     question: str
     user_id: str
@@ -41,9 +184,10 @@ class RegisterRequest(BaseModel):
     name: str
 
 
+# ── Endpoints ─────────────────────────────────────────────────────────────────
 @app.get("/")
 def root():
-    return {"status": "running", "message": "Research RAG API v2.0 is live!"}
+    return {"status": "running", "message": "Research RAG API v3.0 is live!"}
 
 
 @app.post("/register")
@@ -52,11 +196,7 @@ def register(req: RegisterRequest):
         return {"error": "Name cannot be empty"}
     user = create_user(req.name.strip())
     if user:
-        return {
-            "user_id": user["id"],
-            "name": user["name"],
-            "message": f"Welcome {user['name']}!"
-        }
+        return {"user_id": user["id"], "name": user["name"], "message": f"Welcome {user['name']}!"}
     return {"error": "Failed to create user"}
 
 
@@ -64,15 +204,14 @@ def register(req: RegisterRequest):
 def ask(req: QuestionRequest):
     if not req.question.strip():
         return {"error": "Question cannot be empty"}
+    if retriever is None:
+        return {"error": "No documents indexed yet. Please upload PDFs first."}
 
     print(f"Question: {req.question}")
     docs = retrieve_chunks(req.question, retriever)
     result = answer_question(req.question, docs, generator)
 
-    clean_sources = [
-        s.replace("data\\", "").replace("data/", "")
-        for s in result["sources"]
-    ]
+    clean_sources = [s.replace("data\\", "").replace("data/", "") for s in result["sources"]]
 
     save_question(
         user_id=req.user_id,
@@ -90,14 +229,41 @@ def ask(req: QuestionRequest):
     }
 
 
+@app.post("/upload-pdf")
+async def upload_pdf(file: UploadFile = File(...), background_tasks: BackgroundTasks = BackgroundTasks()):
+    if not file.filename.endswith(".pdf"):
+        return {"error": "Only PDF files are allowed"}
+
+    save_path = f"data/{file.filename}"
+    with open(save_path, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+
+    # Generate unique upload ID for progress tracking
+    upload_id = f"{file.filename}_{int(time.time())}"
+    upload_progress[upload_id] = {"status": "queued", "progress": 5, "message": "Upload received, starting indexing..."}
+
+    # Run indexing in background — returns immediately
+    background_tasks.add_task(index_pdf_background, file.filename, save_path, upload_id)
+
+    return {
+        "message": f"{file.filename} received. Indexing started in background.",
+        "upload_id": upload_id,
+        "status": "processing"
+    }
+
+
+@app.get("/upload-progress/{upload_id}")
+def get_upload_progress(upload_id: str):
+    """Poll this endpoint to get real-time indexing progress."""
+    if upload_id not in upload_progress:
+        return {"status": "unknown", "progress": 0, "message": "Upload ID not found"}
+    return upload_progress[upload_id]
+
+
 @app.get("/history/{user_id}")
 def history(user_id: str):
     questions = get_user_history(user_id)
-    return {
-        "user_id": user_id,
-        "count": len(questions),
-        "history": questions
-    }
+    return {"user_id": user_id, "count": len(questions), "history": questions}
 
 
 @app.get("/admin/history")
@@ -106,84 +272,10 @@ def admin_history():
     return {"count": len(all_questions), "history": all_questions}
 
 
-@app.post("/upload-pdf")
-async def upload_pdf(file: UploadFile = File(...)):
-    global retriever
-
-    if not file.filename.endswith(".pdf"):
-        return {"error": "Only PDF files are allowed"}
-
-    start_time = time.time()
-    save_path = f"data/{file.filename}"
-
-    with open(save_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
-    print(f"Saved: {save_path}")
-
-    try:
-        from langchain_community.document_loaders import PyMuPDFLoader
-        from langchain_text_splitters import RecursiveCharacterTextSplitter
-        from langchain_community.embeddings import HuggingFaceEmbeddings
-        from langchain_community.vectorstores import FAISS
-
-        loader = PyMuPDFLoader(save_path)
-        documents = loader.load()
-        print(f"Loaded {len(documents)} pages")
-
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=500,
-            chunk_overlap=50
-        )
-        chunks = splitter.split_documents(documents)
-        print(f"Created {len(chunks)} chunks")
-
-        embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2",
-            model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True}
-        )
-
-        if os.path.exists("faiss_index"):
-            existing = FAISS.load_local(
-                "faiss_index",
-                embeddings,
-                allow_dangerous_deserialization=True
-            )
-            new_index = FAISS.from_documents(chunks, embeddings)
-            existing.merge_from(new_index)
-            existing.save_local("faiss_index")
-            print("Merged with existing index")
-        else:
-            vectorstore = FAISS.from_documents(chunks, embeddings)
-            vectorstore.save_local("faiss_index")
-            print("Created new index")
-
-        retriever = load_retriever(k=8)
-        elapsed = round(time.time() - start_time, 1)
-        all_pdfs = [f for f in os.listdir("data") if f.endswith(".pdf")]
-
-        return {
-            "message": f"{file.filename} uploaded and indexed successfully",
-            "pages": len(documents),
-            "chunks": len(chunks),
-            "time_seconds": elapsed,
-            "total_pdfs_indexed": len(all_pdfs),
-            "status": "ready"
-        }
-
-    except Exception as e:
-        print(f"Incremental index failed: {e}, falling back to full reindex")
-        run_ingestion(data_dir="data", index_dir="faiss_index")
-        retriever = load_retriever(k=8)
-        return {
-            "message": f"{file.filename} uploaded successfully",
-            "status": "ready"
-        }
-
-
 @app.get("/list-papers")
 def list_papers():
-    papers = [f for f in os.listdir("data") if f.endswith(".pdf")]
+    """List papers from Supabase Storage — survives restarts."""
+    papers = get_all_pdfs_from_supabase()
     return {"papers": papers, "count": len(papers)}
 
 
