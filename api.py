@@ -98,7 +98,6 @@ def get_all_pdfs_from_supabase():
 
 
 def index_pdf_background(filename: str, save_path: str, upload_id: str):
-    """Background task to index a PDF and update progress."""
     global retriever
     try:
         from langchain_community.document_loaders import PyMuPDFLoader
@@ -106,43 +105,43 @@ def index_pdf_background(filename: str, save_path: str, upload_id: str):
         from langchain_community.embeddings import HuggingFaceEmbeddings
         from langchain_community.vectorstores import FAISS
 
-        upload_progress[upload_id] = {"status": "loading", "progress": 10, "message": "Loading PDF..."}
+        upload_progress[upload_id] = {"status": "loading", "progress": 5, "message": "Reading PDF..."}
 
         loader = PyMuPDFLoader(save_path)
         documents = loader.load()
         pages = len(documents)
 
-        upload_progress[upload_id] = {"status": "chunking", "progress": 25, "message": f"Chunking {pages} pages..."}
+        upload_progress[upload_id] = {"status": "chunking", "progress": 20, "message": f"Splitting {pages} pages..."}
 
-        splitter = RecursiveCharacterTextSplitter(chunk_size=500, chunk_overlap=50)
+        splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=20)
         chunks = splitter.split_documents(documents)
 
-        upload_progress[upload_id] = {"status": "embedding", "progress": 40, "message": f"Embedding {len(chunks)} chunks..."}
+        upload_progress[upload_id] = {"status": "embedding", "progress": 35, "message": f"Embedding {len(chunks)} chunks..."}
 
         embeddings = HuggingFaceEmbeddings(
             model_name="sentence-transformers/all-MiniLM-L6-v2",
             model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True}
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 64}
         )
 
-        upload_progress[upload_id] = {"status": "indexing", "progress": 65, "message": "Building FAISS index..."}
+        upload_progress[upload_id] = {"status": "embedding", "progress": 60, "message": "Generating vectors..."}
 
         if os.path.exists("faiss_index/index.faiss"):
             existing = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
             new_index = FAISS.from_documents(chunks, embeddings)
+            upload_progress[upload_id] = {"status": "indexing", "progress": 80, "message": "Merging with existing index..."}
             existing.merge_from(new_index)
             existing.save_local("faiss_index")
         else:
             vectorstore = FAISS.from_documents(chunks, embeddings)
+            upload_progress[upload_id] = {"status": "indexing", "progress": 80, "message": "Saving index..."}
             vectorstore.save_local("faiss_index")
 
-        upload_progress[upload_id] = {"status": "saving", "progress": 80, "message": "Saving to cloud storage..."}
+        upload_progress[upload_id] = {"status": "saving", "progress": 90, "message": "Uploading to cloud storage..."}
 
-        # Upload PDF and updated index to Supabase
         upload_pdf_to_supabase(save_path, filename)
         upload_faiss_to_supabase()
 
-        # Reload retriever
         retriever = load_retriever(k=8)
 
         upload_progress[upload_id] = {
