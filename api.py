@@ -2,6 +2,7 @@ import os
 import shutil
 import time
 import asyncio
+import gc
 from fastapi import FastAPI, UploadFile, File, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -121,21 +122,38 @@ def index_pdf_background(filename: str, save_path: str, upload_id: str):
         embeddings = HuggingFaceEmbeddings(
             model_name="sentence-transformers/all-MiniLM-L6-v2",
             model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True, "batch_size": 64}
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 32}  # Reduced from 64
         )
 
         upload_progress[upload_id] = {"status": "embedding", "progress": 60, "message": "Generating vectors..."}
 
+        # Process chunks in batches to avoid OOM
+        batch_size = 100
+        all_vectors = []
+        
+        for i in range(0, len(chunks), batch_size):
+            batch = chunks[i:i+batch_size]
+            batch_vectors = FAISS.from_documents(batch, embeddings)
+            all_vectors.append(batch_vectors)
+            gc.collect()  # Force garbage collection after each batch
+            progress = 60 + int((i / len(chunks)) * 20)
+            upload_progress[upload_id] = {"status": "embedding", "progress": progress, "message": f"Processed {i+len(batch)}/{len(chunks)} chunks..."}
+
+        # Merge all batch vectors
+        upload_progress[upload_id] = {"status": "indexing", "progress": 80, "message": "Merging vectors..."}
+        
         if os.path.exists("faiss_index/index.faiss"):
             existing = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
-            new_index = FAISS.from_documents(chunks, embeddings)
-            upload_progress[upload_id] = {"status": "indexing", "progress": 80, "message": "Merging with existing index..."}
-            existing.merge_from(new_index)
+            for batch_vector in all_vectors:
+                existing.merge_from(batch_vector)
+                gc.collect()
             existing.save_local("faiss_index")
         else:
-            vectorstore = FAISS.from_documents(chunks, embeddings)
-            upload_progress[upload_id] = {"status": "indexing", "progress": 80, "message": "Saving index..."}
-            vectorstore.save_local("faiss_index")
+            merged = all_vectors[0]
+            for batch_vector in all_vectors[1:]:
+                merged.merge_from(batch_vector)
+                gc.collect()
+            merged.save_local("faiss_index")
 
         upload_progress[upload_id] = {"status": "saving", "progress": 90, "message": "Uploading to cloud storage..."}
 
@@ -210,7 +228,7 @@ def ask(req: QuestionRequest):
     docs = retrieve_chunks(req.question, retriever)
     result = answer_question(req.question, docs, generator)
 
-    clean_sources = [s.replace("data\\", "").replace("data/", "") for s in result["sources"]]
+    clean_sources = [s.replace("data\\\\", "").replace("data/", "") for s in result["sources"]]
 
     save_question(
         user_id=req.user_id,
@@ -281,3 +299,4 @@ def list_papers():
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000, reload=False)
+
