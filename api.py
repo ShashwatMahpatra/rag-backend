@@ -122,40 +122,40 @@ def index_pdf_background(filename: str, save_path: str, upload_id: str):
         embeddings = HuggingFaceEmbeddings(
             model_name="sentence-transformers/all-MiniLM-L6-v2",
             model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True, "batch_size": 32}  # Reduced from 64
+            encode_kwargs={"normalize_embeddings": True, "batch_size": 16}  # Reduced from 32
         )
 
         upload_progress[upload_id] = {"status": "embedding", "progress": 60, "message": "Generating vectors..."}
 
-        # Process chunks in batches to avoid OOM
-        batch_size = 100
-        all_vectors = []
+        # Process chunks in SMALLER batches to avoid OOM
+        batch_size = 50  # Reduced from 100
         
+        # Load or create initial index
+        if os.path.exists("faiss_index/index.faiss"):
+            merged_index = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
+        else:
+            merged_index = None
+        
+        # Process and merge incrementally
         for i in range(0, len(chunks), batch_size):
             batch = chunks[i:i+batch_size]
             batch_vectors = FAISS.from_documents(batch, embeddings)
-            all_vectors.append(batch_vectors)
+            
+            if merged_index is None:
+                merged_index = batch_vectors
+            else:
+                merged_index.merge_from(batch_vectors)
+            
             gc.collect()  # Force garbage collection after each batch
-            progress = 60 + int((i / len(chunks)) * 20)
-            upload_progress[upload_id] = {"status": "embedding", "progress": progress, "message": f"Processed {i+len(batch)}/{len(chunks)} chunks..."}
+            progress = 60 + int((i / len(chunks)) * 35)
+            upload_progress[upload_id] = {"status": "embedding", "progress": progress, "message": f"Processed {min(i+batch_size, len(chunks))}/{len(chunks)} chunks..."}
 
-        # Merge all batch vectors
-        upload_progress[upload_id] = {"status": "indexing", "progress": 80, "message": "Merging vectors..."}
-        
-        if os.path.exists("faiss_index/index.faiss"):
-            existing = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
-            for batch_vector in all_vectors:
-                existing.merge_from(batch_vector)
-                gc.collect()
-            existing.save_local("faiss_index")
-        else:
-            merged = all_vectors[0]
-            for batch_vector in all_vectors[1:]:
-                merged.merge_from(batch_vector)
-                gc.collect()
-            merged.save_local("faiss_index")
+        # Save final index
+        upload_progress[upload_id] = {"status": "saving", "progress": 95, "message": "Saving index..."}
+        merged_index.save_local("faiss_index")
+        gc.collect()
 
-        upload_progress[upload_id] = {"status": "saving", "progress": 90, "message": "Uploading to cloud storage..."}
+        upload_progress[upload_id] = {"status": "saving", "progress": 97, "message": "Uploading to cloud storage..."}
 
         upload_pdf_to_supabase(save_path, filename)
         upload_faiss_to_supabase()
