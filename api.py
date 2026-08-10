@@ -7,18 +7,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from supabase import create_client
 from dotenv import load_dotenv
-
 from retriever import load_retriever, retrieve_chunks
 from generator import load_generator, answer_question
 from database import create_user, save_question, get_user_history, get_all_history
-
 load_dotenv()
-
 BUCKET = "rag-storage"
 supabase_client = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
-
 app = FastAPI(title="Research RAG API", version="3.0.0")
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -26,16 +21,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
 # Upload progress tracking
 upload_progress = {}
-
-
 def ensure_dirs():
     os.makedirs("data", exist_ok=True)
     os.makedirs("faiss_index", exist_ok=True)
-
-
 def download_faiss_from_supabase():
     """Download FAISS index from Supabase Storage on startup."""
     try:
@@ -48,8 +38,6 @@ def download_faiss_from_supabase():
     except Exception as e:
         print(f"No FAISS index in Supabase Storage: {e}")
         return False
-
-
 def upload_faiss_to_supabase():
     """Upload FAISS index to Supabase Storage after indexing."""
     try:
@@ -66,8 +54,6 @@ def upload_faiss_to_supabase():
         print("FAISS index uploaded to Supabase Storage.")
     except Exception as e:
         print(f"Failed to upload FAISS index: {e}")
-
-
 def upload_pdf_to_supabase(pdf_path: str, filename: str):
     """Upload a PDF file to Supabase Storage."""
     try:
@@ -81,8 +67,6 @@ def upload_pdf_to_supabase(pdf_path: str, filename: str):
         print(f"PDF uploaded to Supabase Storage: {filename}")
     except Exception as e:
         print(f"Failed to upload PDF to Supabase: {e}")
-
-
 def get_all_pdfs_from_supabase():
     try:
         files = supabase_client.storage.from_(BUCKET).list(
@@ -95,37 +79,23 @@ def get_all_pdfs_from_supabase():
     except Exception as e:
         print(f"Failed to list PDFs: {e}")
         return []
-
-
 def index_pdf_background(filename: str, save_path: str, upload_id: str):
     global retriever
     try:
         from langchain_community.document_loaders import PyMuPDFLoader
         from langchain_text_splitters import RecursiveCharacterTextSplitter
-        from langchain_community.embeddings import HuggingFaceEmbeddings
         from langchain_community.vectorstores import FAISS
-
+        from retriever import get_embeddings
         upload_progress[upload_id] = {"status": "loading", "progress": 5, "message": "Reading PDF..."}
-
         loader = PyMuPDFLoader(save_path)
         documents = loader.load()
         pages = len(documents)
-
         upload_progress[upload_id] = {"status": "chunking", "progress": 20, "message": f"Splitting {pages} pages..."}
-
         splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=20)
         chunks = splitter.split_documents(documents)
-
-        upload_progress[upload_id] = {"status": "embedding", "progress": 35, "message": f"Embedding {len(chunks)} chunks..."}
-
-        embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2",
-            model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True, "batch_size": 64}
-        )
-
-        upload_progress[upload_id] = {"status": "embedding", "progress": 60, "message": "Generating vectors..."}
-
+        upload_progress[upload_id] = {"status": "embedding", "progress": 40, "message": f"Embedding {len(chunks)} chunks via OpenAI..."}
+        embeddings = get_embeddings()
+        upload_progress[upload_id] = {"status": "indexing", "progress": 65, "message": "Building FAISS index..."}
         if os.path.exists("faiss_index/index.faiss"):
             existing = FAISS.load_local("faiss_index", embeddings, allow_dangerous_deserialization=True)
             new_index = FAISS.from_documents(chunks, embeddings)
@@ -142,7 +112,7 @@ def index_pdf_background(filename: str, save_path: str, upload_id: str):
         upload_pdf_to_supabase(save_path, filename)
         upload_faiss_to_supabase()
 
-        retriever = load_retriever(k=8)
+        retriever = load_retriever(k=5)
 
         upload_progress[upload_id] = {
             "status": "complete",
@@ -155,7 +125,6 @@ def index_pdf_background(filename: str, save_path: str, upload_id: str):
     except Exception as e:
         upload_progress[upload_id] = {"status": "error", "progress": 0, "message": str(e)}
         print(f"Indexing failed: {e}")
-
 
 # ── Startup ───────────────────────────────────────────────────────────────────
 print("Starting up...")
