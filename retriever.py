@@ -1,14 +1,15 @@
 import os
 from langchain_community.vectorstores import FAISS
-from langchain_openai import OpenAIEmbeddings
+from langchain_community.embeddings import HuggingFaceEmbeddings
 from dotenv import load_dotenv
 
 load_dotenv()
 
 def get_embeddings():
-    return OpenAIEmbeddings(
-        model="text-embedding-3-small",
-        openai_api_key=os.getenv("OPENAI_API_KEY")
+    return HuggingFaceEmbeddings(
+        model_name="sentence-transformers/all-MiniLM-L6-v2",
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True}
     )
 
 def load_retriever(k=5):
@@ -32,7 +33,6 @@ def load_retriever(k=5):
         search_kwargs={"k": k, "fetch_k": 30, "lambda_mult": 0.6}
     )
     return retriever
-
 
 def retrieve_chunks(question: str, retriever):
     print(f"Retrieving chunks for: '{question}'")
