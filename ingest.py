@@ -5,7 +5,6 @@ from langchain_community.document_loaders import PyMuPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-
 def run_ingestion(data_dir="data", index_dir="faiss_index"):
     print("Starting ingestion...")
     pdf_files = glob.glob(f"{data_dir}/*.pdf")
@@ -13,7 +12,6 @@ def run_ingestion(data_dir="data", index_dir="faiss_index"):
         print("No PDFs found in data/ folder.")
         return False
     print(f"Found {len(pdf_files)} PDF(s): {[os.path.basename(f) for f in pdf_files]}")
-
     documents = []
     for pdf in pdf_files:
         print(f"  Loading: {os.path.basename(pdf)}")
@@ -24,7 +22,6 @@ def run_ingestion(data_dir="data", index_dir="faiss_index"):
             print(f"  Error loading {pdf}: {e}")
             continue
     print(f"Total pages loaded: {len(documents)}")
-
     print("Chunking documents...")
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=800,
@@ -40,13 +37,11 @@ def run_ingestion(data_dir="data", index_dir="faiss_index"):
         model_kwargs={"device": "cpu"},
         encode_kwargs={"normalize_embeddings": True}
     )
-
     print("Building FAISS index...")
     vectorstore = FAISS.from_documents(chunks, embeddings)
     vectorstore.save_local(index_dir)
     print(f"FAISS index saved — {len(chunks)} chunks from {len(pdf_files)} PDFs")
     return True
-
 if __name__ == "__main__":
     script_dir = os.path.dirname(os.path.abspath(__file__))
     os.chdir(script_dir)
