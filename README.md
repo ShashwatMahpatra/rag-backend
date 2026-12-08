@@ -2,6 +2,8 @@
 
 A production-deployed Retrieval-Augmented Generation (RAG) system for semantic Q&A over research papers. Built with FastAPI, FAISS, sentence-transformers, Groq LLM, and Supabase. Deployed on Railway.
 
+NOTE:The live app is not currently working now due to limit issues on the railway app. Will surely get it live again as soon as possible
+
 **Live API:** `https://rag-backend-production-18a5.up.railway.app`  
 **Frontend:** `https://rag-frontend-phi.vercel.app`
 
